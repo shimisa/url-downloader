@@ -1,0 +1,15 @@
+{
+  "urls": [
+    "https://httpbin.org/delay/2",
+    "https://httpbin.org/bytes/1024",
+    "https://jsonplaceholder.typicode.com/posts/1",
+    "https://httpbin.org/json",
+    "https://httpbin.org/xml"
+  ],
+  "max_download_time_seconds": 30,
+  "output_directory": "./downloads",
+  "max_concurrent_downloads": 3,
+  "read_timeout_seconds": 30,
+  "retry_attempts": 3,
+  "retry_delay_seconds": 2
+}
