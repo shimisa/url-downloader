@@ -4,7 +4,7 @@
     "https://httpbin.org/bytes/1024",
     "https://jsonplaceholder.typicode.com/posts/1",
     "https://httpbin.org/json",
-    "https://httpbin.org/xml"
+    "yhgryhrt"
   ],
   "max_download_time_seconds": 30,
   "output_directory": "./downloads",

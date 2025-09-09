@@ -8,6 +8,7 @@ import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -46,8 +47,15 @@ public class DownloadService {
         Semaphore semaphore = new Semaphore(config.maxConcurrentDownloads());
 
         List<CompletableFuture<DownloadResult>> futures = config.urls().stream()
-                .map(url -> downloadSingleUrlAsync(url, config, semaphore))
-                .toList();
+                .map(url -> {
+                    if (!isValidUrl(url)) {
+                        var res = DownloadResult.failure(url, "Invalid URL", 0);
+                        logDownloadResult(res);
+                        return CompletableFuture.completedFuture(res);
+                    }
+                    return downloadSingleUrlAsync(url, config, semaphore);
+
+                }).toList();
 
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
                 .thenApply(ignored -> futures.stream().map(CompletableFuture::join).toList());
@@ -97,11 +105,15 @@ public class DownloadService {
                                 return result;
                             } else {
                                 Files.deleteIfExists(tempFile);
-                                return DownloadResult.failure(urlString, "HTTP " + response.statusCode(), System.currentTimeMillis() - startTime);
+                                DownloadResult result = DownloadResult.failure(urlString, "HTTP " + response.statusCode(), System.currentTimeMillis() - startTime);
+                                logDownloadResult(result);
+                                return result;
                             }
                         } catch (Exception ex) {
                             try { Files.deleteIfExists(tempFile); } catch (Exception ignore) {}
-                            return DownloadResult.failure(urlString, ex.getMessage(), System.currentTimeMillis() - startTime);
+                            DownloadResult result = DownloadResult.failure(urlString, ex.getMessage(), System.currentTimeMillis() - startTime);
+                            logDownloadResult(result);
+                            return result;
                         }
                     })
                     .exceptionally(ex -> {
@@ -110,11 +122,27 @@ public class DownloadService {
                         String msg = ex.getCause() instanceof java.util.concurrent.TimeoutException
                                 ? "Download timed out after " + config.maxDownloadTimeSeconds() + " seconds"
                                 : "Download failed: " + ex.getMessage();
-                        return DownloadResult.failure(urlString, msg, config.maxDownloadTimeSeconds() * 1000L);
+                        DownloadResult result = DownloadResult.failure(urlString, msg, config.maxDownloadTimeSeconds() * 1000L);
+                        logDownloadResult(result);
+                        return result;
                     })
                     .whenComplete((r, t) -> semaphore.release());
             return resultFuture;
         });
+    }
+
+    private boolean isValidUrl(String s) {
+        try {
+            URI uri = new URI(s).normalize();
+            String scheme = uri.getScheme();
+            if (scheme == null) return false;
+            if (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https")) return false;
+            String host = uri.getHost();
+            if (host == null || host.isBlank()) return false;
+            return true;
+        } catch (URISyntaxException e) {
+            return false;
+        }
     }
 
     private String getExtensionFromContentType(String contentType) {
