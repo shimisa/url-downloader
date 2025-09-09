@@ -8,7 +8,7 @@
   ],
   "max_download_time_seconds": 30,
   "output_directory": "./downloads",
-  "max_concurrent_downloads": 3,
+  "max_concurrent_downloads": 5,
   "read_timeout_seconds": 30,
   "retry_attempts": 3,
   "retry_delay_seconds": 2

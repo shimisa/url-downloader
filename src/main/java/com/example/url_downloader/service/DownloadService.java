@@ -2,15 +2,11 @@ package com.example.url_downloader.service;
 
 import com.example.url_downloader.config.DownloadConfig;
 import com.example.url_downloader.model.DownloadResult;
-import com.example.url_downloader.exception.RetryableDownloadException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.retry.RetryCallback;
-import org.springframework.retry.support.RetryTemplate;
-import org.springframework.retry.policy.SimpleRetryPolicy;
-import org.springframework.retry.backoff.FixedBackOffPolicy;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.URL;
 import java.net.http.HttpClient;
@@ -23,12 +19,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.List;
-import java.util.Map;
-import java.util.HashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
-import java.io.IOException;
 
 @Service
 public class DownloadService {
@@ -46,129 +39,82 @@ public class DownloadService {
     }
 
     public CompletableFuture<List<DownloadResult>> downloadUrls(DownloadConfig config) {
-        logger.info("Starting download process for {} URLs with max {} concurrent downloads (using Virtual Threads)",
+        logger.info("Starting download process for {} URLs with max {} concurrent downloads (using Virtual Threads, no retry)",
                 config.urls().size(), config.maxConcurrentDownloads());
 
-        // Create output directory if it doesn't exist
         createOutputDirectory(config.outputDirectory());
-
-        // Use Semaphore to control concurrency with Virtual Threads
         Semaphore semaphore = new Semaphore(config.maxConcurrentDownloads());
 
-        // Submit all downloads as CompletableFutures using Virtual Threads
         List<CompletableFuture<DownloadResult>> futures = config.urls().stream()
-                .map(url -> CompletableFuture
-                        .supplyAsync(() -> downloadSingleUrlWithSemaphore(url, config, semaphore),
-                                    Executors.newVirtualThreadPerTaskExecutor())
-                        .orTimeout(config.maxDownloadTimeSeconds(), java.util.concurrent.TimeUnit.SECONDS)
-                        .exceptionally(throwable -> {
-                            // Handle timeout and other exceptions by converting them to failed DownloadResult
-                            String errorMessage;
-                            if (throwable instanceof java.util.concurrent.TimeoutException) {
-                                errorMessage = "Download timed out after " + config.maxDownloadTimeSeconds() + " seconds";
-                            } else {
-                                errorMessage = "Download failed: " + throwable.getMessage();
-                            }
-                            return DownloadResult.failure(url, errorMessage, config.maxDownloadTimeSeconds() * 1000L);
-                        }))
+                .map(url -> downloadSingleUrlAsync(url, config, semaphore))
                 .toList();
 
-        // Combine all futures into a single result
         return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
-                .thenApply(ignored -> futures.stream()
-                        .map(CompletableFuture::join)
-                        .toList());
+                .thenApply(ignored -> futures.stream().map(CompletableFuture::join).toList());
     }
 
-    private DownloadResult downloadSingleUrlWithSemaphore(String urlString, DownloadConfig config, Semaphore semaphore) {
-        try {
-            semaphore.acquire(); // Acquire permit for concurrency control
-            return downloadSingleUrl(urlString, config);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return DownloadResult.failure(urlString, "Download interrupted", System.currentTimeMillis());
-        } finally {
-            semaphore.release(); // Always release the permit
-        }
-    }
-
-    private DownloadResult downloadSingleUrl(String urlString, DownloadConfig config) {
-        long startTime = System.currentTimeMillis();
-        try {
-            return downloadWithRetry(urlString, config, startTime);
-        } catch (Exception e) {
-            long duration = System.currentTimeMillis() - startTime;
-            String errorMsg = "Download failed after all retry attempts: " + e.getMessage();
-            logger.error("Failed to download {}: {}", urlString, errorMsg);
-            return DownloadResult.failure(urlString, errorMsg, duration);
-        }
-    }
-
-    private DownloadResult downloadWithRetry(String urlString, DownloadConfig config, long startTime) {
-        // Configure retry template
-        RetryTemplate retryTemplate = new RetryTemplate();
-
-        // Set retry policy with config values
-        Map<Class<? extends Throwable>, Boolean> retryableExceptions = new HashMap<>();
-        retryableExceptions.put(RetryableDownloadException.class, true);
-        retryableExceptions.put(HttpTimeoutException.class, true);
-        retryableExceptions.put(ConnectException.class, true);
-        retryableExceptions.put(IOException.class, true);
-        retryTemplate.setRetryPolicy(new SimpleRetryPolicy(config.retryAttempts(), retryableExceptions));
-
-        // Set backoff policy with config values
-        FixedBackOffPolicy backOffPolicy = new FixedBackOffPolicy();
-        backOffPolicy.setBackOffPeriod(config.retryDelaySeconds() * 1000L); // Convert to milliseconds
-        retryTemplate.setBackOffPolicy(backOffPolicy);
-
-        try {
-            return retryTemplate.execute(context -> {
-                logger.info("Download attempt {} for: {}",
-                        context.getRetryCount() + 1, urlString);
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(URI.create(urlString))
-                        .header("User-Agent", "URLDownloader/1.0")
-                        .timeout(Duration.ofSeconds(config.readTimeoutSeconds()))
-                        .GET()
-                        .build();
-                Path tempFile = null;
-                try {
-                    tempFile = Files.createTempFile(Paths.get(config.outputDirectory()), "download-", ".tmp");
-                    HttpResponse<Path> response = httpClient.send(request, HttpResponse.BodyHandlers.ofFile(tempFile));
-                    if (response.statusCode() >= 200 && response.statusCode() < 300) {
-                        URL url = URI.create(urlString).toURL();
-                        String finalExtension = getExtensionFromContentType(response.headers().firstValue("content-type").orElse(null));
-                        String newFileName = generateFileName(url, finalExtension);
-                        Path newOutputPath = Paths.get(config.outputDirectory(), newFileName);
-                        Files.move(tempFile, newOutputPath);
-                        long duration = System.currentTimeMillis() - startTime;
-                        long fileSize = Files.size(newOutputPath);
-                        DownloadResult result = DownloadResult.success(urlString, newFileName, fileSize, duration);
-                        logDownloadResult(result);
-                        return result;
-                    } else if (shouldRetry(response.statusCode())) {
-                        logger.warn("Download attempt {} failed for {}: HTTP {}. Will retry...",
-                                context.getRetryCount() + 1, urlString, response.statusCode());
-                        throw new RetryableDownloadException("HTTP " + response.statusCode() + ": " + response.uri());
-                    } else {
-                        logger.error("Non-retryable HTTP error for {}: {}", urlString, response.statusCode());
-                        throw new RuntimeException("HTTP " + response.statusCode() + ": " + response.uri());
-                    }
-                } catch (Exception ex) {
-                    // Clean up temp file if it was created
-                    if (tempFile != null && Files.exists(tempFile)) {
-                        try { Files.delete(tempFile); } catch (Exception ignore) {}
-                    }
-                    logger.error("Exception during download for {}: {}", urlString, ex);
-                    throw ex;
-                }
-            });
-        } catch (Exception e) {
-            long duration = System.currentTimeMillis() - startTime;
-            String errorMsg = "Download failed after " + config.retryAttempts() + " attempts: " + e.getMessage();
-            logger.error("All retry attempts failed for {}: {}", urlString, errorMsg, e);
-            return DownloadResult.failure(urlString, errorMsg, duration);
-        }
+    private CompletableFuture<DownloadResult> downloadSingleUrlAsync(String urlString, DownloadConfig config, Semaphore semaphore) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                semaphore.acquire();
+                return null;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("Download interrupted");
+            }
+        }).thenCompose(ignored -> {
+            long startTime = System.currentTimeMillis();
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(urlString))
+                    .header("User-Agent", "URLDownloader/1.0")
+                    .timeout(Duration.ofSeconds(config.readTimeoutSeconds()))
+                    .GET()
+                    .build();
+            Path tempFile;
+            try {
+                tempFile = Files.createTempFile(Paths.get(config.outputDirectory()), "download-", ".tmp");
+            } catch (IOException e) {
+                semaphore.release();
+                return CompletableFuture.completedFuture(
+                        DownloadResult.failure(urlString, "Failed to create temp file", 0));
+            }
+            CompletableFuture<HttpResponse<Path>> responseFuture =
+                    httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofFile(tempFile));
+            CompletableFuture<DownloadResult> resultFuture = responseFuture
+                    .orTimeout(config.maxDownloadTimeSeconds(), java.util.concurrent.TimeUnit.SECONDS)
+                    .thenApply(response -> {
+                        try {
+                            if (response.statusCode() >= 200 && response.statusCode() < 300) {
+                                URL url = URI.create(urlString).toURL();
+                                String ext = getExtensionFromContentType(response.headers().firstValue("content-type").orElse(null));
+                                String newFileName = generateFileName(url, ext);
+                                Path newOutputPath = Paths.get(config.outputDirectory(), newFileName);
+                                Files.move(tempFile, newOutputPath);
+                                long duration = System.currentTimeMillis() - startTime;
+                                long fileSize = Files.size(newOutputPath);
+                                DownloadResult result = DownloadResult.success(urlString, newFileName, fileSize, duration);
+                                logDownloadResult(result);
+                                return result;
+                            } else {
+                                Files.deleteIfExists(tempFile);
+                                return DownloadResult.failure(urlString, "HTTP " + response.statusCode(), System.currentTimeMillis() - startTime);
+                            }
+                        } catch (Exception ex) {
+                            try { Files.deleteIfExists(tempFile); } catch (Exception ignore) {}
+                            return DownloadResult.failure(urlString, ex.getMessage(), System.currentTimeMillis() - startTime);
+                        }
+                    })
+                    .exceptionally(ex -> {
+                        responseFuture.cancel(true); // Cancel HTTP request if timed out or failed
+                        try { Files.deleteIfExists(tempFile); } catch (Exception ignore) {}
+                        String msg = ex.getCause() instanceof java.util.concurrent.TimeoutException
+                                ? "Download timed out after " + config.maxDownloadTimeSeconds() + " seconds"
+                                : "Download failed: " + ex.getMessage();
+                        return DownloadResult.failure(urlString, msg, config.maxDownloadTimeSeconds() * 1000L);
+                    })
+                    .whenComplete((r, t) -> semaphore.release());
+            return resultFuture;
+        });
     }
 
     private String getExtensionFromContentType(String contentType) {
@@ -189,10 +135,6 @@ public class DownloadService {
         };
     }
 
-    private boolean shouldRetry(int statusCode) {
-        // Retry on server errors (5xx) and some client errors
-        return statusCode >= 500 || statusCode == 429 || statusCode == 408;
-    }
 
     private void createOutputDirectory(String outputDirectory) {
         try {
